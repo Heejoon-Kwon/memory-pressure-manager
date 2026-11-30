@@ -169,8 +169,8 @@ class HistoryWindow(Gtk.Window):
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.add(root)
         root.pack_start(label('MEMORY PRESSURE MANAGER', 'eyebrow'), False, False, 0)
-        root.pack_start(label('자동 대응 기록', 'title'), False, False, 0)
-        note = label('기록은 이 기기에만 저장됩니다. 최근 2,000건까지 보관하고 최신 200건을 표시합니다.', 'muted')
+        root.pack_start(label('시스템 조사와 변경', 'title'), False, False, 0)
+        note = label('이 기기에 저장된 조사 보고서와 승인·실행 결과를 확인합니다.', 'muted')
         note.set_line_wrap(True)
         root.pack_start(note, False, False, 0)
         scroll = Gtk.ScrolledWindow()
@@ -201,6 +201,16 @@ class HistoryWindow(Gtk.Window):
         for child in self.content.get_children():
             self.content.remove(child)
         try:
+            agent_db = STATE / 'system-agent.sqlite3'
+            if agent_db.exists():
+                from system_agent.store import Store
+                activities=Store(agent_db).activities()
+                for item in activities:
+                    when=datetime.fromtimestamp(item['time']).strftime('%Y.%m.%d %H:%M:%S')
+                    self.card(item['title']+' · '+when,item['body'])
+                if not activities:self.card('아직 조사 기록이 없습니다','조사와 승인 결과가 여기에 표시됩니다.')
+                self.content.show_all()
+                return
             APP_NAMES.update(read_labels(STATE / 'probe.sqlite3'))
             skills, events = read_history(STATE / 'probe.sqlite3')
             self.content.pack_start(label(f'저장된 회수 규칙 · {len(skills)}개', 'eyebrow'), False, False, 0)
@@ -363,17 +373,30 @@ class Window(Gtk.Window):
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroll.add(content)
         root.pack_start(scroll, True, True, 0)
-        help_text = label('숫자가 작을수록 중요 · 보호를 켜면 자동 정리 제외', 'muted')
+        help_text = label('숫자가 작을수록 중요 · 보호는 사용자 선호이며 OS 보호 적용은 별도 승인', 'muted')
         help_text.set_line_wrap(True)
         root.pack_start(help_text, False, False, 0)
         self.history_button = Gtk.Button(label='대응 기록 · 회수 규칙')
         self.history_button.get_style_context().add_class('history-button')
         self.history_button.connect('clicked', self.show_history)
         root.pack_start(self.history_button, False, False, 0)
+        self.approvals = Gtk.Button(label='시스템 변경 승인')
+        self.approvals.get_style_context().add_class('history-button')
+        self.approvals.connect('clicked',self.review_change)
+        root.pack_start(self.approvals,False,False,0)
         self.history_window = None
         self.entries, self.tabs, self.tab_pending = {}, {}, {}
         self.render()
         self.timer = GLib.timeout_add_seconds(3, self.render)
+
+    def review_change(self,*_):
+        from approval_ui import review
+        source=Path(__file__).resolve().parent
+        if not (source/'.venv/bin/python').is_file():
+            try:source=Path(json.loads((source/'runtime-source.json').read_text())['source'])
+            except (ValueError,OSError,KeyError):
+                self.note.set_text('실행 경로를 확인할 수 없습니다. 설치를 다시 실행하세요.');return
+        review(self,STATE,source,read(RUNTIME/'status.json').get('config_path'))
 
     def destroyed(self, *_):
         if getattr(self, 'timer', None):
@@ -521,10 +544,10 @@ class Window(Gtk.Window):
             flags = [name for flag, name in (('active', '사용 중'), ('pinned', '고정'),
                      ('audible', '소리 재생'), ('discarded', '회수됨')) if item[flag]]
             if item.get('standalone'):
-                flags = ['Chrome 앱 · 창 종료', *[f for f in flags if f != '사용 중']]
+                flags = ['Chrome 앱', *[f for f in flags if f != '사용 중']]
                 flags.append('사용 중' if item.get('windowFocused') else '백그라운드')
             entry['memory'].set_text('회수됨' if item['discarded'] else '')
-            entry['detail'].set_text('저장 중…' if pending else ' · '.join(flags or [('Chrome 앱 · 창 종료' if item.get('standalone') else '프로필 ' + profile[:4])]))
+            entry['detail'].set_text('저장 중…' if pending else ' · '.join(flags or [('Chrome 앱' if item.get('standalone') else '프로필 ' + profile[:4])]))
             if not pending:
                 self.update_controls(entry, item['priority'], item['supported'])
 
@@ -537,7 +560,7 @@ class Window(Gtk.Window):
             self.metrics.set_text('— %')
             self.health.set_text('감시 중지')
             self.note.set_text('Memory Pressure Manager 서비스가 실행 중이 아닙니다')
-            self.ai_note.set_text('서비스를 시작하면 자동 대응을 준비합니다')
+            self.ai_note.set_text('서비스를 시작하면 시스템 조회·분석을 준비합니다')
             self.available.set_text('—'); self.swap.set_text('—'); self.cost.set_text('—')
             self.ram_bar.set_fraction(0)
             data = {}
@@ -553,8 +576,10 @@ class Window(Gtk.Window):
             self.note.set_tooltip_text('실행 위치: ' + data.get('source_dir', '구버전: 위치 정보 없음') + '\n빌드: ' + data.get('build', '구버전'))
             kernel = data.get('kernel_protection', {})
             protection = f"커널 보호 {kernel.get('applied',0)}개 · OOM 데몬 보호 {kernel.get('oomd_scopes',0)}개" if kernel.get('installed') else '커널 보호 미적용 · 관리자 헬퍼 설치 필요'
+            if 'pending_changes' in data:protection = '변경 승인 모드 · 자동 종료·회수 사용 안 함'
             self.ai_note.set_text(protection + '\nAI · ' + data.get('ai_status', '연결 상태 확인 필요') + '\n' + data.get('optimization_status', ''))
-            self.history_button.set_label(f"대응 기록 보기    ·    회수 규칙 {data['learned_skills']}")
+            self.approvals.set_label(f"시스템 변경 승인    ·    {data.get('pending_changes',0)}건 대기")
+            self.history_button.set_label('시스템 조사·변경 이력' if 'pending_changes' in data else f"대응 기록 보기    ·    회수 규칙 {data['learned_skills']}")
         saved = read_priorities(STATE / 'priorities.json')
         items = data.get('apps', [])
         self.apps_heading.set_text(f'앱 · 프로세스  {len(items)}')

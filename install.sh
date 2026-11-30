@@ -11,7 +11,10 @@ python3 -m venv .venv
 extensions="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/probe@local"
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 mkdir -p "$extensions/assets" "$units"
-install -m 644 extension/extension.js extension/metadata.json window.py history.py priorities.py chrome_tabs.py response_labels.py build_info.py "$extensions/"
+install -m 644 extension/extension.js extension/metadata.json window.py history.py priorities.py chrome_tabs.py response_labels.py build_info.py approval_ui.py "$extensions/"
+mkdir -p "$extensions/system_agent"
+install -m 644 system_agent/__init__.py system_agent/store.py "$extensions/system_agent/"
+python3 -c 'import json,sys,pathlib; pathlib.Path(sys.argv[2]).write_text(json.dumps({"source":sys.argv[1]}))' "$root" "$extensions/runtime-source.json"
 install -m 644 assets/*.svg "$extensions/assets/"
 # systemd specifiers and double quotes require escaping inside ExecStart.
 escaped_root=$(printf '%s' "$root" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')

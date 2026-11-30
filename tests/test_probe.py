@@ -88,7 +88,7 @@ class ProbeTests(unittest.TestCase):
         self.assertFalse(same_candidates('["stall", true, ["chrome"]]',
                                          '["stall", true, ["slack"]]'))
 
-    def test_diagnostics_redacts_key_and_reports_eligible_apps(self):
+    def test_diagnostics_redacts_key_and_reports_approval_policy(self):
         from diagnostics import inspect
         apps = group_apps([process(10, 'chrome'), process(20, 'code')])
         with tempfile.TemporaryDirectory() as tmp, \
@@ -99,7 +99,9 @@ class ProbeTests(unittest.TestCase):
             self.assertTrue(report['api_key_configured'])
             self.assertNotIn('super-secret', str(report))
             chrome = next(app for app in report['detected_apps'] if app['name'] == 'Google Chrome')
-            self.assertTrue(chrome['eligible'])
+            self.assertFalse(chrome['eligible'])
+            self.assertEqual(chrome['blocked_reason'],'approval_required')
+            self.assertTrue(report['system_agent']['writes_require_local_approval'])
             self.assertFalse((Path(tmp) / 'absent.db').exists())
 
     def test_history_preserves_existing_skills_and_records_advice(self):

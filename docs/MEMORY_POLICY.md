@@ -1,48 +1,39 @@
-# 메모리 자동 관리 정책과 근거
+# Linux 메모리 조사와 변경 원칙
 
-## 조사한 구현과 적용 범위
+이 문서는 에이전트의 `inspect_linux(memory_guidance)` 도구로 읽는 로컬 운영 지침입니다. 도구 출력과 실제 측정을 우선하며 문서 자체는 현재 시스템 상태나 변경 효과의 증거가 아닙니다.
 
-- [Meta TMO](https://engineering.fb.com/2022/06/20/data-infrastructure/transparent-memory-offloading-more-memory-at-a-fraction-of-the-cost-and-power/): 압박 피드백을 이용해 메모리를 압축 RAM/SSD로 오프로딩합니다. 이 프로젝트는 제한된 cgroup 회수와 측정 피드백을 구현합니다. 압박이 심하면 선제 회수를 중단하며, TMO 전체 구현이나 동등한 성능을 제공하지는 않습니다.
-- [cgroup v2 memory.reclaim](https://docs.kernel.org/admin-guide/cgroup-v2.html): 특정 cgroup의 페이지 회수 인터페이스입니다. 위임된 쓰기 권한이 있는 사용자 전용 앱 범위만 사용합니다. 권한이 없으면 실행하지 않고 관리창에 이유를 표시합니다.
-- [zram](https://docs.kernel.org/admin-guide/blockdev/zram.html) 및 [zswap](https://docs.kernel.org/admin-guide/mm/zswap.html): 압축은 CPU 비용을 사용해 물리 메모리/디스크 I/O를 절약할 수 있습니다. 압축률과 워크로드에 따라 효과가 다르고 전체 메모리 부족을 없애지는 않습니다.
-- [systemd zram-generator](https://github.com/systemd/zram-generator): 영구적인 압축 스왑 구성에 사용합니다. Ubuntu 26.04의 패키지는 `systemd-zram-generator`입니다. 기존 압축 설정은 덮어쓰지 않습니다.
+## 측정부터 시작
 
-## 실행 순서
+- `/proc/meminfo`의 MemAvailable을 사용합니다. 사용률 하나, swap 점유율 하나로 장애를 판정하지 않습니다.
+- 메모리 PSI의 some/full, vmstat의 swap-in/out·major faults·IO wait, OOM/oomd 로그를 함께 봅니다. 누적 카운터와 구간별 변화량을 구분합니다. 높은 swap 점유율은 현재 thrashing을 뜻하지 않습니다.
+- 앱 RSS에는 공유 페이지가 중복될 수 있습니다. smaps_rollup의 PSS/anonymous/file 및 cgroup memory.stat·events·pressure로 원인을 좁힙니다. VM/컨테이너 메모리는 이미 호스트 지표에 포함됩니다.
+- 캐시·슬랩이 회수 가능한지, 익명 메모리와 압축/디스크 swap이 병목인지 구분합니다. 정보가 없거나 권한이 없으면 추측을 실제 측정처럼 표현하지 않습니다.
 
-1. 가용 메모리와 PSI를 확인합니다. 단순히 스왑이 많이 찼다는 이유로 프로세스를 종료하지 않습니다.
-2. 주의 단계에서 권한과 상태가 허용되면, 보호하지 않은 전용 앱 범위의 페이지를 기본 64 MiB씩 회수합니다. 호출은 작업 스레드에서 수행합니다. 압축 스왑 여유가 있으면 익명 페이지 회수도 허용하며, 그렇지 않으면 파일 페이지 회수만 요청합니다. 보호 범위·혼합 범위·시스템 서비스는 제외합니다.
-3. 회수 전략은 저장된 규칙을 먼저 사용합니다. 실시간 대응은 로컬 규칙을 사용하고, AI는 압박 해소 후 근거 문서와 대응 이력으로 다음 계획을 평가합니다. AI는 허용된 행동 ID만 선택하며 명령어나 커널 설정을 생성하지 않습니다.
-4. 실제 회수 요청이 완료된 뒤 가용 메모리 증가와 PSI를 관찰합니다. 개선이 확인된 경우에만 규칙을 저장합니다. 이는 관측된 효과이며 인과관계를 완벽히 증명하지는 않습니다. 효과가 없으면 규칙을 제거합니다.
-5. 페이지 회수가 불가능하거나 부족하면 브라우저 회수, 앱 종료 순서로 진행합니다. 보호된 대상은 항상 로컬 정책으로 다시 검사합니다. 실시간 대응은 API를 기다리지 않습니다.
+## 후보 변경과 제한
 
-## 압축 스왑 설치
+- zram은 압축된 페이지를 RAM에 저장합니다. 논리 장치 크기는 물리 RAM을 추가하지 않습니다. CPU·압축률·메타데이터 비용을 고려하고 zswap과의 중복 구성을 확인합니다. 현재 도구는 이미 구성된 `dev-zram0.swap`의 시작만 제안합니다. 장치 생성이나 패키지 설치를 실행했다고 주장하면 안 됩니다.
+- zswap은 backing swap 앞의 압축 캐시입니다. 현재 도구는 상태 조회만 지원합니다.
+- swappiness는 swap 사용률 목표가 아니라 익명/파일 페이지 회수의 상대 비용을 조절합니다. 0이 swap을 완전히 끄는 것은 아닙니다. 압축 swap 환경에서도 워크로드별 측정이 필요합니다.
+- vfs_cache_pressure·watermark_scale_factor는 다른 메모리·IO 비용을 증가시킬 수 있습니다. 이전 값과 되돌리기 절차를 남기고 변경 후 PSI·가용 메모리·swap IO를 다시 봅니다. 설정은 현재 부팅에만 적용하며 sysctl.d에 자동 저장하지 않습니다.
+- MemoryLow는 best-effort reclaim 보호이며 RAM 보장이 아닙니다. MemoryHigh는 reclaim/throttle을 유발하며 앱 지연을 증가시킬 수 있습니다. MemorySwapMax는 swap을 제한하므로 OOM 위험을 높일 수 있습니다. 사용자에게 보호된 앱의 자원 제한을 무심코 낮추지 않습니다.
+- ManagedOOMPreference는 systemd-oomd 선택에만 영향을 줍니다. 커널 OOM과 별개이며 cgroup 소유자·위임 조건에 따라 무시될 수 있습니다. 설정 성공만으로 보호됐다고 판정하지 않습니다.
+- renice는 CPU 스케줄링 변경이며 RAM 회수 기법이 아닙니다. 사용자 서비스 중지는 관련 작업을 중단할 수 있으므로 해당 서비스와 의존성을 확인합니다.
+- `swapoff`, 전역 drop_caches, 무제한 shell, 무차별 kill을 최적화의 기본 수단으로 사용하지 않습니다. 현재 에이전트는 이러한 변경을 지원하지 않습니다.
 
-일반 사용자 프로세스가 커널 압축 스왑 장치를 만들 권한은 없습니다. 아래 확인 명령은 변경하지 않고 현재 상태와 적용할 설정만 출력합니다.
+## 승인과 검증
 
-```sh
-.venv/bin/python configure_memory.py --config config.yml
-```
+조사는 자동으로 수행할 수 있지만 모든 시스템 변경은 로컬 승인 후 실행합니다. 변경 이유, 정확한 명령, 예상 효과, 이전 상태, 되돌리기 방법을 표시합니다. 되돌리기도 별도의 변경이므로 자동 수행하지 않습니다. 작업이 시간 초과됐다면 결과가 불명확한 것으로 기록하고 상태를 다시 조회합니다.
 
-새 zram 구성이 가능하다고 표시된 환경에서 다음 명령으로 설치할 수 있습니다.
+승인된 변경 결과와 새 측정을 다음 조사에 전달합니다. 조회 성공·명령 종료 코드 0·프로세스 종료 기록만으로 '최적화 스킬'을 만들지 않습니다. 인과관계를 검증하지 않은 자동 실행 규칙을 재사용하지 않습니다. 현재 에이전트는 분석/승인/실행 이력을 보관하며 자동 스킬 실행을 제공하지 않습니다.
 
-```sh
-sudo .venv/bin/python configure_memory.py --config config.yml --apply
-```
+## 원문
 
-RAM의 50%, 최대 8 GiB의 논리 zram 장치를 기본값으로 생성하고 우선순위 100으로 스왑에 추가합니다. 실제 RAM 소모는 압축된 페이지와 메타데이터입니다. 기존 디스크 스왑은 유지하며 `swapoff`하지 않습니다. 기존 디스크 스왑의 데이터가 즉시 zram으로 이동하는 것은 아닙니다. zswap 또는 다른 zram 관리자가 있으면 자동으로 중복 설치하지 않습니다.
-
-설치된 설정은 `/etc/systemd/zram-generator.conf.d/60-memory-pressure-manager.conf`입니다. 되돌리려면 이 파일을 삭제하고 작업을 저장한 뒤 재부팅하세요. 메모리가 부족할 때 스왑 장치를 즉시 끄는 작업은 하지 마세요.
-
-## 회수 규칙과 효과 이력
-
-현재 구현은 제한된 회수 행동의 결과 통계와 로컬 규칙을 재사용합니다. 개별 앱·웹 앱 종료 기록은 효과 이력에 보존하며 실행 규칙에 포함하지 않습니다. 자동 AI 분석은 기본적으로 꺼져 있고, 분석의 비용 대비 효과는 검증되지 않았습니다. 다른 앱의 동시 메모리 사용 때문에 유효한 작은 개선을 버리지 않도록, 최소 약 32 MiB 개선과 행동 완료 여부를 확인하며 시스템 전체가 정상으로 돌아왔는지는 별도 판단합니다. 정책 변경으로 종료가 차단된 경우는 효과 검증 실패와 구분합니다. 미식별 JVM과 세션 보조 프로세스는 자동 종료하지 않습니다.
-
-RAG는 로컬 문서 검색이며 별도 LLM이나 벡터 DB를 상주시켜 RAM을 더 사용하지 않습니다. API 비용 가드는 기존과 동일하게 적용됩니다. 관리자 권한이 필요한 커널 기능이 아직 설정되지 않은 환경에서 마치 실행된 것처럼 스킬을 만들지 않습니다.
-
-## 예방 임계값과 OS 보호 범위
-
-예방 제어는 가용 메모리와 감소 속도로 일찍 시작하며, 히스테리시스로 정상과 위험 상태 사이의 잦은 전환을 줄입니다.
-
-관리자 헬퍼의 커널 보호는 [oom_score_adj](https://docs.kernel.org/filesystems/proc.html)에 기반합니다. systemd-oomd의 범위 선택은 커널 OOM과 별개이며, [ManagedOOMPreference](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html)의 소유자 신뢰 조건을 충족하는 전용 cgroup에만 제외 속성을 적용합니다. 화면에서 커널 PID 수와 OOM 데몬 범위 수를 각각 확인해야 합니다.
-
-예방 구간은 종료 없는 회수에만 사용합니다. 추세 예측이나 가용 메모리 20%라는 이유로 앱 종료를 허용하지 않습니다. 프로세스·웹 앱 종료는 별도의 부족 조건과 가용 메모리 8% 이하 게이트를 통과해야 하며, 압박이 해소되면 진행 중인 강제 종료 전환도 취소합니다. 새 앱과 새 셸이 열린 터미널은 60초간 종료 후보에서 제외합니다.
+- [Linux PSI](https://docs.kernel.org/accounting/psi.html)
+- [proc 및 메모리 지표](https://docs.kernel.org/filesystems/proc.html)
+- [cgroup v2 memory controller](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+- [vm sysctl](https://docs.kernel.org/admin-guide/sysctl/vm.html)
+- [zram](https://docs.kernel.org/admin-guide/blockdev/zram.html)
+- [zswap](https://docs.kernel.org/admin-guide/mm/zswap.html)
+- [systemd resource control](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html)
+- [systemd-oomd](https://www.freedesktop.org/software/systemd/man/latest/systemd-oomd.service.html)
+- [Meta TMO](https://engineering.fb.com/2022/06/20/data-infrastructure/transparent-memory-offloading-more-memory-at-a-fraction-of-the-cost-and-power/)는 압박 피드백 기반 오프로딩 설계 참고입니다. 이 프로젝트가 TMO를 구현하거나 동등한 성능을 검증한 것은 아닙니다.

@@ -53,7 +53,7 @@ class PreventionTests(unittest.TestCase):
             def is_set(self): return self.n>=4
             def wait(self,_): self.n+=1
         with tempfile.TemporaryDirectory() as tmp, patch('probe.RUNTIME',Path(tmp)), patch('probe.overrides',return_value={'slack':500}):
-            owner=Probe({'watch':{'systemd_oom_preference':False},'openai':{'api_key':'test','monthly_budget_usd':1}},Path(tmp)/'db')
+            owner=Probe({'system_agent':{'enabled':False},'watch':{'systemd_oom_preference':False},'openai':{'api_key':'test','monthly_budget_usd':1}},Path(tmp)/'db')
             owner.stop=Stop()
             owner.watch.sample=Mock(return_value=Sample(16*GIB,GIB,0,0,0,0))
             owner.analysis.applications=Mock(return_value=group_apps([process(999999,'slack',rss=400)]))
@@ -63,7 +63,7 @@ class PreventionTests(unittest.TestCase):
             try:
                 with patch('probe.ResponseAgent.close') as close, patch('probe.notify'), patch('probe.time.monotonic',side_effect=[0,1,2,3]):
                     owner.run()
-                    close.assert_called_once()
+                    close.assert_not_called()
                     owner.advisor.advise.assert_not_called()
             finally:
                 owner.executor.shutdown()
@@ -77,7 +77,7 @@ class PreventionTests(unittest.TestCase):
             def is_set(self): return self.n>=4
             def wait(self,_): self.n+=1
         with tempfile.TemporaryDirectory() as tmp, patch('probe.RUNTIME',Path(tmp)), patch('probe.overrides',return_value={'slack':500}):
-            owner=Probe({'watch':{'systemd_oom_preference':False},'openai':{'api_key':'test','monthly_budget_usd':1}},Path(tmp)/'db')
+            owner=Probe({'system_agent':{'enabled':False},'watch':{'systemd_oom_preference':False},'openai':{'api_key':'test','monthly_budget_usd':1}},Path(tmp)/'db')
             owner.stop=Stop()
             owner.watch.sample=Mock(return_value=Sample(16*GIB,3*GIB,0,0,0,0))
             owner.analysis.applications=Mock(return_value=group_apps([process(999999,'slack',rss=400)]))
@@ -102,7 +102,7 @@ class PreventionTests(unittest.TestCase):
             def is_set(self): return self.n>=4
             def wait(self,_): self.n+=1
         with tempfile.TemporaryDirectory() as tmp, patch('probe.RUNTIME',Path(tmp)), patch('probe.overrides',return_value={'slack':500}):
-            owner=Probe({'watch':{'systemd_oom_preference':False},'openai':{'api_key':'test','monthly_budget_usd':1}},Path(tmp)/'db')
+            owner=Probe({'system_agent':{'enabled':False},'watch':{'systemd_oom_preference':False},'openai':{'api_key':'test','monthly_budget_usd':1}},Path(tmp)/'db')
             owner.stop=Stop()
             owner.watch.sample=Mock(side_effect=[Sample(16*GIB,GIB,0,0,0,0)]*3+[Sample(16*GIB,8*GIB,0,0,0,0)])
             owner.analysis.applications=Mock(return_value=group_apps([process(999999,'slack',rss=400)]))
@@ -112,7 +112,7 @@ class PreventionTests(unittest.TestCase):
             try:
                 with patch('probe.ResponseAgent.close') as close, patch('probe.notify'), patch('probe.time.monotonic',side_effect=[0,1,2,3]):
                     owner.run()
-                    close.assert_called_once()
+                    close.assert_not_called()
                     owner.advisor.advise.assert_not_called()
             finally:
                 owner.executor.shutdown()

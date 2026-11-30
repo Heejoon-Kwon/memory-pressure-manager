@@ -22,6 +22,7 @@ def inspect(config, priorities, database):
         'diagnostic_source': str(Path(__file__).resolve().parent),
         'api_key_configured': bool(settings.get('api_key') or __import__('os').environ.get('OPENAI_API_KEY')),
         'model': model,
+        'system_agent': {'enabled':config.get('system_agent',{}).get('enabled',True), 'writes_require_local_approval':True, 'automatic_termination':False},
         'prevention': config.get('prevention', {'enabled':True,'action_available_percent':20,'warning_available_percent':25}),
         'writable_reclaim_app_scopes': reclaimable,
         'monthly_budget_usd': settings.get('monthly_budget_usd', 0),
@@ -38,9 +39,9 @@ def inspect(config, priorities, database):
         },
         'detected_apps': [{'name': a.name, 'memory_mib': round(a.rss / MIB),
                            'priority': priority(a.key, priorities),
-                           'leader_count': len(a.leaders), 'eligible': a in candidates,
-                           'blocked_reason': ResponseAgent.blocked_reason(a, priorities)} for a in apps],
-        'skills_count': None, 'recent_events': [],
+                           'leader_count': len(a.leaders), 'eligible': False,
+                           'blocked_reason': 'approval_required' if a.managed else 'system_process'} for a in apps],
+        'skills_count': 0, 'recent_events': [],
     }
     runtime = Path(__import__('os').environ.get('XDG_RUNTIME_DIR') or __import__('os').environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'probe'
     try:
@@ -64,7 +65,7 @@ def inspect(config, priorities, database):
             with sqlite3.connect(f'{Path(database).resolve().as_uri()}?mode=ro', uri=True, timeout=3) as db:
                 tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if 'skills' in tables:
-                    result['skills_count'] = db.execute('SELECT COUNT(*) FROM skills').fetchone()[0]
+                    result['stored_rule_records'] = db.execute('SELECT COUNT(*) FROM skills').fetchone()[0]
                 if 'history' in tables:
                     rows = db.execute('SELECT datetime(timestamp, \'unixepoch\', \'localtime\'), kind, details FROM history ORDER BY id DESC LIMIT 12').fetchall()
                     for when, kind, raw in rows:

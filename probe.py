@@ -191,6 +191,7 @@ def recovery_verified(before, after, critical_percent, exited):
 
 class Probe:
     def __init__(self, config, database):
+        self.config = config
         cfg = config.get('watch', {})
         self.interval = int(cfg.get('interval_seconds', 5))
         self.threshold = float(cfg.get('critical_available_percent', 8))
@@ -241,215 +242,8 @@ class Probe:
         return choice
 
     def run(self):
-        previous = None
-        next_inventory = 0
-        next_action = 0
-        next_notice = 0
-        apps = []
-        settings = {}
-        trial = None
-        advice = None
-        used_advice = False
-        declined_scenarios = set()
-        unsuccessful_apps = set()
-        summary = '메모리 감시 중'
-        ai_disabled_reported = False
-        ai_status = '자동 API 호출 꺼짐 · 로컬 대응 실행' if not self.automatic_analysis else '기록 분석 대기 · 대응은 로컬 실행' if self.advisor.enabled else 'API 키 또는 월 예산 확인'
-        last_level = None
-        postmortem = None
-        while not self.stop.is_set():
-            now = time.monotonic()
-            sample = self.watch.sample()
-            level = self.early.classify(sample, self.analysis.pressure(sample), now)
-            emergency = sample.available_percent <= 3 or ((sample.full or 0) >= 10 and sample.available_percent < 8)
-            if emergency:
-                level = 'critical'
-            if level == 'normal' and last_level == 'critical' and self.automatic_analysis and self.advisor.enabled and (postmortem is None or postmortem.done()):
-                options = ResponseAgent.candidates(apps, settings)[:5]
-                if options:
-                    postmortem = self.executor.submit(self.ask_advisor, scenario_for(sample, previous, options), snapshot(sample), [{'id':a.key, 'rss_mib':round(a.rss/MIB)} for a in options])
-            termination_allowed = level == 'critical' and sample.available_percent <= min(self.threshold, 8)
-            if level != last_level and level != 'normal':
-                self.event('pressure_' + level, {'memory': snapshot(sample)})
-            last_level = level
-            current_settings = overrides()
-            if now >= next_inventory or current_settings != settings or emergency:
-                apps = self.analysis.applications()
-                with sqlite3.connect(self.database) as db:
-                    db.executemany('INSERT OR REPLACE INTO app_labels VALUES (?,?)', [(a.key, a.name) for a in apps])
-                next_inventory = now + (2 if level != 'normal' else 5)
-                settings = current_settings
-                if self.protection:
-                    self.protection.sync(apps, settings)
-            publish(RUNTIME / 'protection.json', apps, settings, atomic_json)
-            if advice and advice[1].done() and not ResponseAgent.candidates(apps, settings):
-                # A completed app request must not block tab handling after its app disappeared.
-                advice = None
-                used_advice = False
-            if level == 'normal':
-                if summary.startswith('메모리 압박 · '):
-                    summary = '메모리 감시 중'
-                used_advice = False
-                declined_scenarios.clear()
-                unsuccessful_apps.clear()
-            if trial and not termination_allowed and not trial.get('forced'):
-                trial['forced'] = True
-                self.event('action_cancelled', {'app':trial['app'], 'display_name':trial['target'].name, 'reason':'force_cancelled_pressure_relieved'})
-            if trial and self.allow_force and not trial.get('forced') and now >= trial['force_at']:
-                trial['forced'] = True
-                try:
-                    alive = get_process(trial['process'].pid)
-                    if alive and alive.started == trial['process'].started:
-                        ResponseAgent.close(trial['target'], overrides(), force=True)
-                        self.event('action_forced', {'app': trial['app'], 'display_name': trial['target'].name, 'source': trial['source']})
-                        trial['verify_at'] = min(trial['verify_at'], now + max(self.interval, 5))
-                except (OSError, ValueError, psutil.Error):
-                    self.event('force_blocked', {'app': trial['app'], 'display_name': trial['target'].name})
-                    self.event('action_cancelled', {'app':trial['app'], 'display_name':trial['target'].name})
-                    trial = None
-            if trial and sample.available - trial['before'].available >= 32*MIB:
-                try:
-                    exited_now = get_process(trial['process'].pid)
-                    if not exited_now or exited_now.started != trial['process'].started:
-                        trial['verify_at'] = now
-                except psutil.NoSuchProcess:
-                    trial['verify_at'] = now
-                except (psutil.Error,OSError):
-                    pass
-            if trial and now >= trial['verify_at']:
-                try:
-                    proc = get_process(trial['process'].pid)
-                    exited = not proc or proc.started != trial['process'].started
-                except psutil.NoSuchProcess:
-                    exited = True
-                except (psutil.Error, OSError):
-                    exited = False
-                key = trial['scenario']
-                if recovery_verified(trial['before'], sample, self.threshold, exited):
-                    self.skills.save(key, trial['app'])
-                    self.event('action_effective', {'scenario': key, 'app': trial['app'], 'source': trial['source'], 'display_name': trial.get('display_name'), 'before_mib': round(trial['before'].available / MIB), 'after_mib': round(sample.available / MIB)})
-                    summary = '앱 종료 후 메모리 개선 관측 · 효과 기록 저장'
-                    notify(summary)
-                else:
-                    self.skills.discard(key)
-                    self.event('recovery_failed', {'scenario': key, 'app': trial['app'], 'source': trial['source'], 'display_name': trial.get('display_name'), 'before_mib': round(trial['before'].available / MIB), 'after_mib': round(sample.available / MIB)})
-                    unsuccessful_apps.add(trial['app'])
-                    summary = '메모리 회복 미확인 · 저장된 대응 해제'
-                    used_advice = False
-                    notify(summary)
-                trial = None
-
-            reclaim_busy = False
-            if not trial and advice is None and not self.tab_response.trial and not self.tab_response.future:
-                reclaim_busy = self.reclaim_response.tick(sample, level, now, apps, settings)
-                if reclaim_busy:
-                    summary = self.reclaim_response.summary
-                    ai_status = '메모리 회수 · ' + summary
-            tab_busy = reclaim_busy
-            if not trial and not reclaim_busy and advice is None and now >= next_action and (self.early.active or level == 'critical' or self.tab_response.trial):
-                tab_busy = self.tab_response.tick(sample, level, now)
-                if tab_busy:
-                    summary = self.tab_response.summary
-                    ai_status = '탭 대응 · ' + summary
-            if termination_allowed and not trial and not tab_busy and now >= next_action:
-                candidates = [app for app in ResponseAgent.candidates(apps, settings)
-                              if app.key not in unsuccessful_apps]
-                if not candidates:
-                    if now >= next_notice:
-                        detail = explain(apps, settings, unsuccessful_apps, RUNTIME)
-                        summary = '메모리 압박 · ' + detail['summary']
-                        self.event('no_candidates', {'memory': snapshot(sample), 'blocked': detail['blocked'], 'tabs': detail['tabs']})
-                        notify(summary)
-                        next_notice = now + self.cooldown
-                else:
-                    best_priority = priority(candidates[0].key, settings)
-                    candidates = [a for a in candidates if priority(a.key, settings) == best_priority]
-                    candidates = self.skills.rank(candidates)
-                    scenario = scenario_for(sample, previous, candidates)
-                    app = self.skills.get(scenario, candidates)
-                    source = 'skill' if app else None
-                    if app is None:
-                        app = next((a for a in candidates if a.key == getattr(self,'planned_choice',None)),None)
-                        if app: source = 'plan'
-                    if not self.advisor.enabled and not ai_disabled_reported:
-                        reason = 'no_api_key' if not self.advisor.key else 'zero_budget'
-                        self.event('ai_disabled', {'reason': reason})
-                        ai_disabled_reported = True
-                    declined = scenario in declined_scenarios
-                    if not app and advice and advice[1].done():
-                        asked_scenario, future = advice
-                        advice = None
-                        try:
-                            choice = future.result()
-                            # Pressure/swap readings can change while the API is in flight;
-                            # only reuse a response if the permitted candidates still match.
-                            if same_candidates(asked_scenario, scenario):
-                                ai_status = 'AI 응답 수신'
-                                declined = choice == 'none'
-                                if declined:
-                                    declined_scenarios.add(scenario)
-                                app = next((a for a in candidates if a.key == choice), None)
-                                if app:
-                                    source = 'ai'
-                            else:
-                                used_advice = False
-                                ai_status = '후보 변경 · AI 재분석 대기'
-                        except BudgetExceeded:
-                            ai_status = '월 예산으로 AI 호출 차단'
-                            LOG.info('월 예산으로 API 분석 차단')
-                        except Exception as exc:
-                            ai_status = 'AI 오류: ' + type(exc).__name__
-                            LOG.warning('API 분석을 완료하지 못함 (%s)', type(exc).__name__)
-                    if emergency and not app:
-                        advice = None
-                        declined = False
-                        used_advice = True
-                        source = 'emergency'
-                    if app or (not advice and not declined):
-                        app = app or candidates[0]
-                        source = source or 'local'
-                        # Check the policy again immediately before signaling.
-                        current = overrides()
-                        fresh = [a for a in ResponseAgent.candidates(apps, current)
-                                 if a.key not in unsuccessful_apps]
-                        next_action = now + (2 if level == 'critical' else self.cooldown)
-                        if fresh and priority(app.key, current) == priority(fresh[0].key, current):
-                            try:
-                                ResponseAgent.close(app, current)
-                            except (ValueError, OSError, psutil.Error) as exc:
-                                self.skills.discard(scenario)
-                                self.event('action_failed', {'scenario': scenario, 'app': app.key, 'source': source, 'error': type(exc).__name__})
-                                unsuccessful_apps.add(app.key)
-                                LOG.info('앱 종료 요청 보류 (%s)', type(exc).__name__)
-                            else:
-                                self.event('action_requested', {'scenario': scenario, 'app': app.key, 'source': source, 'display_name': app.name})
-                                summary = app.name + ' 종료 요청 · 메모리 회복 확인 중'
-                                notify(summary)
-                                trial = {'scenario': scenario, 'app': app.key, 'process': app.leaders[0],
-                                         'before': sample, 'source': source, 'display_name': app.name, 'target': app, 'forced': False,
-                                         'force_at': now + (2 if emergency else self.force_after), 'verify_at': now + (6 if emergency else max(self.force_after + 2, min(self.verify_seconds, 6)))}
-                    elif declined:
-                        next_action = now + (2 if level == 'critical' else self.cooldown)
-                        summary = '현재 대응 후보의 종료 보류'
-            elif level != 'critical' and advice and advice[1].done():
-                advice = None
-
-            guard = protection_status()
-            protected_pids = set(guard.get('protected_pids', []))
-            atomic_json(RUNTIME / 'status.json', {
-                **snapshot(sample), 'usage': round(100 - sample.available_percent), 'level': level,
-                'kernel_protection': guard, 'timestamp': time.time(), 'build': BUILD, 'source_dir': str(Path(__file__).resolve().parent), 'pid': os.getpid(), 'cost_micro': self.budget.monthly()['estimated_microusd'],
-                'termination_allowed': termination_allowed, 'discard_allowed': self.early.active or level == 'critical',
-                'optimization_status': self.reclaim_response.capability, 'status': summary, 'ai_status': ai_status, 'apps': [{'id': a.key, 'name': a.name, 'rss_mib': round(a.rss / MIB),
-                                          'kernel_pid_count': sum(p.pid in protected_pids for p in a.processes), 'process_count':len(a.processes),
-                                          'blocked_reason': ResponseAgent.blocked_reason(a, settings, unsuccessful_apps),
-                                          'eligible': ResponseAgent.blocked_reason(a, settings, unsuccessful_apps) is None, 'priority': priority(a.key, settings) if a.managed else 0}
-                                         for a in apps],
-                'protected_scopes': len(self.protection.applied) if self.protection else 0,
-                'learned_skills': self.skills.count(),
-            })
-            previous = sample
-            self.stop.wait(min(self.interval, 1 if level != 'normal' else 2))
+        from system_agent.runtime import monitor
+        return monitor(self)
 
     def close(self):
         self.stop.set()
@@ -516,6 +310,7 @@ def main():
         except BlockingIOError:
             parser.error('Memory Pressure Manager가 이미 실행 중입니다')
         guard = Probe(config, STATE / 'probe.sqlite3')
+        guard.config_path = path.resolve()
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: guard.stop.set())
         try:
