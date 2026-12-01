@@ -16,7 +16,19 @@ openai:
 system_agent:
   enabled: true
   analysis_interval_seconds: 300
-  max_tool_steps: 8
+  max_tool_steps: 8              # Model rounds, including a final summary round
+  max_tool_calls: 24             # Read calls; separate from model rounds
+  skills:
+    enabled: true
+    available_percent: 12        # Sustained low availability; warnings alone do not trigger AI
+    consecutive_samples: 3
+    verification_seconds: 30
+    verification_timeout_seconds: 90
+    stable_samples: 3
+    min_recovered_mib: 128
+    ttl_days: 30
+    no_action_cooldown_seconds: 1800
+    max_ai_attempts_per_incident: 2
   cache_ttl_seconds:
     host: 86400
     memory: 2

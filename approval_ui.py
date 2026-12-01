@@ -20,7 +20,7 @@ def review(parent,state,source,config_path=None):
     dialog.set_default_size(520,560)
     dialog.add_button('거부',Gtk.ResponseType.REJECT)
     dialog.add_button('승인하고 실행',Gtk.ResponseType.ACCEPT)
-    text=('대상 명령\n'+shlex.join(p['argv'])+'\n\n권한: '+('관리자 인증 필요' if p['root'] else '현재 사용자')+
+    text=('대상 명령\n'+shlex.join(p['argv'])+('\n표준 입력: '+p['stdin'].strip() if p.get('stdin') else '')+'\n\n권한: '+('관리자 인증 필요' if p['root'] else '현재 사용자')+
           '\n\n확인한 대상 상태\n'+json.dumps(p.get('target'),ensure_ascii=False,indent=2)+'\n\n변경 이유\n'+p['reason']+'\n\n예상 효과 (제안자의 설명)\n'+p['expected_effect']+
           '\n\n되돌리기 (자동 실행되지 않음)\n'+p['rollback']+'\n\n이 승인에는 표시된 명령 한 번만 포함됩니다.')
     view=Gtk.TextView(editable=False,cursor_visible=False,wrap_mode=Gtk.WrapMode.WORD_CHAR,

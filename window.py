@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import re
 from datetime import datetime
 import tempfile
 import time
@@ -161,6 +162,15 @@ def event_text(kind, details):
     return title, '\n'.join(lines)
 
 
+def report_markup(body):
+    text=GLib.markup_escape_text(body)
+    text=re.sub(r'^#{1,6}\s+(.+)$',r'<b>\1</b>',text,flags=re.MULTILINE)
+    text=re.sub(r'\*\*(.+?)\*\*',r'<b>\1</b>',text)
+    text=re.sub(r'`([^`\n]+)`',r'<tt>\1</tt>',text)
+    text=re.sub(r'\[([^]\n]+)\]\((https?://[^\s)]+)\)',r'<a href="\2">\1</a>',text)
+    return re.sub(r'^- ', '• ', text, flags=re.MULTILINE)
+
+
 class HistoryWindow(Gtk.Window):
     def __init__(self, parent):
         super().__init__(title='메모리 관리 · 대응 기록', transient_for=parent)
@@ -169,7 +179,7 @@ class HistoryWindow(Gtk.Window):
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.add(root)
         root.pack_start(label('MEMORY PRESSURE MANAGER', 'eyebrow'), False, False, 0)
-        root.pack_start(label('시스템 조사와 변경', 'title'), False, False, 0)
+        root.pack_start(label('스킬과 대응 기록', 'title'), False, False, 0)
         note = label('이 기기에 저장된 조사 보고서와 승인·실행 결과를 확인합니다.', 'muted')
         note.set_line_wrap(True)
         root.pack_start(note, False, False, 0)
@@ -190,7 +200,8 @@ class HistoryWindow(Gtk.Window):
         heading.set_line_wrap(True)
         heading.set_max_width_chars(38)
         box.pack_start(heading, False, False, 0)
-        text = label(body, 'muted')
+        text = label('', 'muted')
+        text.set_markup(report_markup(body))
         text.set_max_width_chars(42)
         text.set_line_wrap(True)
         text.set_selectable(True)
@@ -204,7 +215,18 @@ class HistoryWindow(Gtk.Window):
             agent_db = STATE / 'system-agent.sqlite3'
             if agent_db.exists():
                 from system_agent.store import Store
-                activities=Store(agent_db).activities()
+                agent_store=Store(agent_db)
+                saved=agent_store.skills()
+                active=sum(s['state']=='active' for s in saved)
+                self.content.pack_start(label(f'검증된 스킬 · 활성 {active}개', 'eyebrow'), False, False, 0)
+                if not saved:self.card('검증된 스킬 없음','승인한 대응을 실행한 뒤 지속적 회복을 확인하면 저장합니다. 명령 성공만으로 저장하지 않습니다.')
+                for skill in saved:
+                    state={'active':'활성','expired':'유효기간 만료','disabled':'실패로 비활성화'}.get(skill['state'],skill['state'])
+                    last=datetime.fromtimestamp(skill['last_used']).strftime('%m.%d %H:%M') if skill['last_used'] else '없음'
+                    condition={'low_available':'가용 메모리 부족','reclaim_stall':'메모리 회수 지연','swap_thrashing':'지속적인 스왑 입출력','manual':'사용자 조사'}.get(skill['context']['kind'],skill['context']['kind'])
+                    self.card(skill['title']+' · '+state,f"조건: {condition} · 동일 시스템 구성\n검증 성공 {skill['successes']}회 · 실패 {skill['failures']}회 · 최근 {last}\n{skill['template']['expected_effect']}")
+                self.content.pack_start(label('최근 대응과 조사', 'eyebrow'),False,False,0)
+                activities=agent_store.activities()
                 for item in activities:
                     when=datetime.fromtimestamp(item['time']).strftime('%Y.%m.%d %H:%M:%S')
                     self.card(item['title']+' · '+when,item['body'])
@@ -576,10 +598,10 @@ class Window(Gtk.Window):
             self.note.set_tooltip_text('실행 위치: ' + data.get('source_dir', '구버전: 위치 정보 없음') + '\n빌드: ' + data.get('build', '구버전'))
             kernel = data.get('kernel_protection', {})
             protection = f"커널 보호 {kernel.get('applied',0)}개 · OOM 데몬 보호 {kernel.get('oomd_scopes',0)}개" if kernel.get('installed') else '커널 보호 미적용 · 관리자 헬퍼 설치 필요'
-            if 'pending_changes' in data:protection = '변경 승인 모드 · 자동 종료·회수 사용 안 함'
+            if 'pending_changes' in data:protection = '스킬 우선 대응 · 모든 시스템 변경은 로컬 승인'
             self.ai_note.set_text(protection + '\nAI · ' + data.get('ai_status', '연결 상태 확인 필요') + '\n' + data.get('optimization_status', ''))
             self.approvals.set_label(f"시스템 변경 승인    ·    {data.get('pending_changes',0)}건 대기")
-            self.history_button.set_label('시스템 조사·변경 이력' if 'pending_changes' in data else f"대응 기록 보기    ·    회수 규칙 {data['learned_skills']}")
+            self.history_button.set_label(f"스킬·대응 이력    ·    활성 {data.get('learned_skills',0)}개" if 'pending_changes' in data else f"대응 기록 보기    ·    회수 규칙 {data['learned_skills']}")
         saved = read_priorities(STATE / 'priorities.json')
         items = data.get('apps', [])
         self.apps_heading.set_text(f'앱 · 프로세스  {len(items)}')

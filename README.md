@@ -1,13 +1,14 @@
 # memory-pressure-manager
 
-Ubuntu GNOME용 메모리 감시 및 Linux 시스템 조사 에이전트입니다. AI가 Linux 도구로 메모리 병목을 조사하고 변경을 제안하며, 사용자가 로컬 승인 창에서 확인한 명령만 실행합니다. 같은 도구를 stdio MCP 서버로도 제공합니다.
+Ubuntu GNOME용 메모리 감시 및 Linux 시스템 조사 에이전트입니다. 저장된 검증 스킬로 먼저 대응하고, 스킬이 없거나 실패한 경우 AI가 Linux 도구로 메모리 병목을 조사하고 변경을 제안하며, 사용자가 로컬 승인 창에서 확인한 명령만 실행합니다. 같은 도구를 stdio MCP 서버로도 제공합니다.
 
 ## 주요 기능
 
 - 상단 바 RAM·API 비용 표시, 메모리 압박 알림, 앱·프로세스·Chrome 탭 조회
 - 메모리/IO PSI, swap, zram/zswap, cgroup, OOM 로그, 커널 설정 조사
 - 조회 시각·TTL·재부팅 식별자가 있는 SQLite 컨텍스트 캐시
-- OpenAI의 다단계 도구 호출, 조사 보고서와 변경 결과 이력
+- 스킬 우선 대응, 실행 후 회복 검증, 실패 스킬 비활성화와 AI 대체 조사
+- OpenAI의 다단계 도구 호출, 요약 보고서와 분리된 원문 진단 이력
 - 변경 명령·대상·예상 효과·되돌리기 설명을 보여주는 로컬 승인 창
 - 승인 후 sysctl, 사용자 서비스, 앱 cgroup 자원 설정 등 제한된 시스템 조작
 - 월간 API 예산 검사와 사용량 기록; AI 연결이 끊겨도 로컬 감시 유지
@@ -50,6 +51,7 @@ system_agent:
   enabled: true              # 감시 중 압박 감지 시 AI 조사
   analysis_interval_seconds: 300
   max_tool_steps: 8
+  max_tool_calls: 24
   cache_ttl_seconds:
     host: 86400
     memory: 2
@@ -61,7 +63,7 @@ chmod 600 config.yml
 systemctl --user restart memory-pressure-manager.service
 ```
 
-자동 조사는 메모리 압박이 관측될 때 실행합니다. 승인된 변경이 끝나면 새 측정으로 결과를 조사합니다. 호출 오류나 예산 초과 시 해당 에이전트의 추가 API 호출을 중지하며, 설정을 고친 뒤 서비스를 재시작합니다. 로컬 비용은 추정치로 서버 결제 금액과 다를 수 있습니다.
+실제 압박이 연속 관측되면 저장된 스킬을 먼저 확인합니다. 스킬 재사용에는 API를 호출하지 않고 새 승인을 요청합니다. 실행 후 로컬 표본으로 회복을 검증하며, 처음 성공한 대응만 스킬로 저장합니다. 실패한 스킬은 비활성화하고 필요할 때만 AI를 호출합니다. 동일 압박 중 반복 호출과 최근 변경 불필요 결과는 억제합니다. 사용률 경고 자체는 AI 호출 조건이 아닙니다. 호출 오류나 예산 초과 시 해당 에이전트의 추가 API 호출을 중지하며, 설정을 고친 뒤 서비스를 재시작합니다. 로컬 비용은 추정치로 서버 결제 금액과 다를 수 있습니다.
 
 즉시 조사하거나 API 없이 도구를 확인할 수 있습니다.
 
@@ -71,7 +73,7 @@ systemctl --user restart memory-pressure-manager.service
 .venv/bin/python system_agent_cli.py --config config.yml analyze
 ```
 
-`analyze`는 예산 안에서 실제 API를 호출합니다. 변경 제안이 생기면 알림이 오며 관리창의 **시스템 변경 승인**에서 확인합니다. 거부·만료된 제안은 실행되지 않습니다.
+`analyze`는 일치 스킬이 없고 조사가 필요한 경우 예산 안에서 실제 API를 호출합니다. 변경 제안이 생기면 알림이 오며 관리창의 **시스템 변경 승인**에서 확인합니다. 거부·만료된 제안은 실행되지 않습니다.
 
 ## MCP
 
@@ -96,7 +98,7 @@ Chrome 탭을 보려면 `chrome://extensions`에서 개발자 모드를 켜고 `
 
 ## 정책 및 한계
 
-[메모리 관리 원칙과 커널 문서](docs/MEMORY_POLICY.md)를 도구로 읽을 수 있습니다. 에이전트는 조사와 승인 요청을 수행하며, 특정 변경이 성능을 개선하거나 OOM을 방지한다고 보장하지 않습니다. 현재 지원하는 변경은 [시스템 에이전트 가이드](docs/SYSTEM_AGENT.md)의 여섯 종류입니다. 설치되지 않은 도구나 권한이 없는 로그는 조회 불가로 반환합니다.
+[메모리 관리 원칙과 커널 문서](docs/MEMORY_POLICY.md)를 도구로 읽을 수 있습니다. 에이전트는 조사와 승인 요청을 수행하며, 특정 변경이 성능을 개선하거나 OOM을 방지한다고 보장하지 않습니다. 현재 지원하는 변경은 [시스템 에이전트 가이드](docs/SYSTEM_AGENT.md)의 일곱 종류입니다. 제한된 cgroup 페이지 회수도 로컬 승인 후 실행합니다. 스킬의 저장·재사용·실패·호출 억제 기준은 [스킬 수명주기](docs/SKILL_LIFECYCLE.md)를 참고하세요. 설치되지 않은 도구나 권한이 없는 로그는 조회 불가로 반환합니다.
 
 ```sh
 systemctl --user stop memory-pressure-manager.service

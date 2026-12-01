@@ -78,4 +78,12 @@ def inspect(config, priorities, database):
                                                         'error_type': d.get('error'), 'source': d.get('source')})
         except sqlite3.Error:
             result['database_error'] = '이력 데이터베이스를 읽을 수 없습니다'
+    agent_db=Path(database).parent/'system-agent.sqlite3'
+    if agent_db.is_file():
+        try:
+            with sqlite3.connect(f'{agent_db.resolve().as_uri()}?mode=ro',uri=True,timeout=3) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='learned_skills'").fetchone():
+                    result['skills_count']=db.execute("SELECT COUNT(*) FROM learned_skills WHERE state='active'").fetchone()[0]
+                    result['disabled_skills_count']=db.execute("SELECT COUNT(*) FROM learned_skills WHERE state='disabled'").fetchone()[0]
+        except sqlite3.Error:result['agent_database_error']='스킬 데이터베이스를 읽을 수 없습니다'
     return result

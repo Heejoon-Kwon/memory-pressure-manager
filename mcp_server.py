@@ -42,7 +42,7 @@ def inspect_user_unit(unit:str,force:bool=False)->dict:
 
 @mcp.tool()
 def propose_system_change(action:str,parameters:dict,reason:str,expected_effect:str,rollback:str)->dict:
-    """Propose set_sysctl, renice_process, user_service zram_service, set_cgroup_limit or set_oom_preference. Local approval is mandatory; this tool never executes."""
+    """Propose reclaim_user_unit, set_sysctl, renice_process, user_service zram_service, set_cgroup_limit or set_oom_preference. Local approval is mandatory; this tool never executes."""
     return tools.propose(action,parameters,reason,expected_effect,rollback)
 
 def topic_tool(topic):
