@@ -225,3 +225,49 @@ class SkillCycleTests(unittest.TestCase):
         self.engine.complete_ai(work['incident_id'],{'kind':'no_action'},self.base+351)
         self.assertIsNone(self.engine.tick(self.obs(700,0.1,20,20)))
         self.assertEqual(self.store.active_incident(self.store.boot())['data']['ai_count'],2)
+
+    def test_realistic_128mib_relief_can_verify_without_impossible_two_percent_headroom(self):
+        self.engine.tick(self.obs(0,11.8,3,1))
+        self.engine.tick(self.obs(5,11.8,3,1))
+        work=self.engine.tick(self.obs(10,11.8,3,1))
+        request=self.attach_ai(work,11,{'unit':'app-test.scope','mib':256})
+        self.execute_mock(request,12,baseline=self.obs(12,11.8,3,1))
+        self.tools.action_metrics=lambda plan:{'memory_current':2*1024**3-128*1024**2}
+        for at in (18,23,48):self.engine.tick(self.obs(at,12.6,0,0))
+        self.assertEqual(len(self.store.skills(active_only=True)),1)
+        self.assertIsNone(self.store.active_incident(self.store.boot()))
+
+    def test_partial_relief_still_under_pressure_is_not_falsely_saved(self):
+        work=self.trigger()
+        request=self.attach_ai(work,11,{'unit':'app-test.scope','mib':256})
+        self.execute_mock(request,12)
+        self.tools.action_metrics=lambda plan:{'memory_current':2*1024**3-128*1024**2}
+        for at in (18,23,48):self.engine.tick(self.obs(at,7.8,3,1))
+        self.assertEqual(self.store.skills(),[])
+
+    def test_free_local_plan_bootstraps_a_verified_skill_with_no_ai_work(self):
+        self.tools.propose_local_reclaim=lambda:self.tools.propose(parameters={'unit':'app-test.scope','mib':256})
+        self.assertIsNone(self.trigger())
+        incident=self.store.active_incident(self.store.boot())
+        self.assertEqual(incident['data']['ai_count'],0)
+        attempt=self.store.attempt(incident['data']['attempt'])
+        self.assertEqual(attempt['source'],'local')
+        self.execute_mock(self.tools.proposals[-1],12)
+        self.recover(12)
+        self.assertEqual(len(self.store.skills(active_only=True)),1)
+
+    def test_only_verified_learning_completes_the_paid_outcome_slot(self):
+        from system_agent.spending import SpendingGuard
+        work=self.trigger()
+        request=self.tools.propose(parameters={'unit':'app-test.scope','mib':256})
+        guard=SpendingGuard(self.store,{'openai':{'automatic_analysis':True,'max_automatic_analyses_per_day':2}})
+        session=guard.begin('automatic',work['incident_id'],work['memory'])
+        guard.reserve_request(session,100)
+        guard.finish(session,'proposal',request_id=request['request_id'])
+        self.engine.complete_ai(work['incident_id'],{'kind':'proposal','request_id':request['request_id'],'session_id':session},self.base+11)
+        self.execute_mock(request,12)
+        self.recover(12)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT state FROM paid_sessions WHERE id=?',(session,)).fetchone()[0],'verified')
+        self.assertFalse(guard.status()['paused'])
+        self.assertFalse(guard.status()['pending_unverified_analysis'])

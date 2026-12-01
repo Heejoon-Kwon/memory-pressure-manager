@@ -32,3 +32,9 @@ class Budget:
         with sqlite3.connect(self.path) as db:
             total, pending = db.execute("SELECT COALESCE(SUM(COALESCE(actual,reserved)),0), COALESCE(SUM(CASE WHEN status='pending' THEN reserved ELSE 0 END),0) FROM usage WHERE month=?", (month,)).fetchone()
         return {'month_utc': month, 'estimated_microusd': total, 'pending_microusd': pending, 'limit_microusd': self.limit, 'notice': '로컬 추정치는 서버 결제 금액과 다를 수 있습니다.'}
+
+    def cancel_undispatched(self, request_id):
+        """Release a reservation only when no provider request was dispatched."""
+        with sqlite3.connect(self.path) as db:
+            cur=db.execute("UPDATE usage SET actual=0,input_tokens=0,output_tokens=0,status='cancelled' WHERE id=? AND status='pending'",(request_id,))
+            if cur.rowcount!=1:raise ValueError('unknown or finalized reservation')

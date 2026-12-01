@@ -1,6 +1,6 @@
 # memory-pressure-manager
 
-Ubuntu GNOME용 메모리 감시 및 Linux 시스템 조사 에이전트입니다. 저장된 검증 스킬로 먼저 대응하고, 스킬이 없거나 실패한 경우 AI가 Linux 도구로 메모리 병목을 조사하고 변경을 제안하며, 사용자가 로컬 승인 창에서 확인한 명령만 실행합니다. 같은 도구를 stdio MCP 서버로도 제공합니다.
+Ubuntu GNOME용 메모리 감시 및 Linux 시스템 조사 에이전트입니다. 저장된 검증 스킬로 먼저 대응하고, 스킬이 없으면 제한된 로컬 페이지 회수를 먼저 제안하고, 유료 분석을 명시적으로 허용한 경우에만 AI가 Linux 도구로 메모리 병목을 조사하고 변경을 제안하며, 사용자가 로컬 승인 창에서 확인한 명령만 실행합니다. 같은 도구를 stdio MCP 서버로도 제공합니다.
 
 ## 주요 기능
 
@@ -40,15 +40,19 @@ journalctl --user -u memory-pressure-manager.service -n 30
 
 ## 설정
 
-`config.yml`의 OpenAI API 키와 월 예산을 입력합니다. 모델은 변경 가능합니다. 키와 예산이 없으면 API 호출 없이 감시와 로컬 MCP 조회를 사용할 수 있습니다.
+AI 분석을 명시적으로 사용할 때 `config.yml`에 OpenAI API 키와 월 예산을 입력합니다. 모델은 변경 가능합니다. 자동 API는 기본적으로 꺼져 있습니다. 키와 월 예산을 입력해도 자동 결제하지 않으며 로컬 감시·스킬 재사용·MCP 조회는 유지합니다.
 
 ```yaml
 openai:
+  automatic_analysis: false    # 원인·효과 확인 전 자동 유료 호출 차단
+  max_automatic_analyses_per_day: 1
+  max_automatic_model_requests: 3
+  max_analysis_cost_usd: 0.02
   api_key: ""                # OpenAI secret API key 또는 OPENAI_API_KEY 환경변수
   model: gpt-6-luna
   monthly_budget_usd: 0       # 0이면 API 호출 없음; 사용할 월 예산으로 변경
 system_agent:
-  enabled: true              # 감시 중 압박 감지 시 AI 조사
+  enabled: true              # 로컬 감시·스킬 관리; 자동 API는 별도 설정
   analysis_interval_seconds: 300
   max_tool_steps: 8
   max_tool_calls: 24
@@ -63,11 +67,12 @@ chmod 600 config.yml
 systemctl --user restart memory-pressure-manager.service
 ```
 
-실제 압박이 연속 관측되면 저장된 스킬을 먼저 확인합니다. 스킬 재사용에는 API를 호출하지 않고 새 승인을 요청합니다. 실행 후 로컬 표본으로 회복을 검증하며, 처음 성공한 대응만 스킬로 저장합니다. 실패한 스킬은 비활성화하고 필요할 때만 AI를 호출합니다. 동일 압박 중 반복 호출과 최근 변경 불필요 결과는 억제합니다. 사용률 경고 자체는 AI 호출 조건이 아닙니다. 호출 오류나 예산 초과 시 해당 에이전트의 추가 API 호출을 중지하며, 설정을 고친 뒤 서비스를 재시작합니다. 로컬 비용은 추정치로 서버 결제 금액과 다를 수 있습니다.
+실제 압박이 연속 관측되면 저장된 스킬을 먼저 확인합니다. 자동 유료 분석은 별도로 명시적으로 켜야 하며, 진단으로 실행 가능한 대응이 있는지 먼저 확인하세요. 스킬 재사용에는 API를 호출하지 않고 새 승인을 요청합니다. 스킬이 없어도 보호하지 않은 전용 앱 cgroup에서 제한된 로컬 페이지 회수를 한 번 제안할 수 있으며, 이를 실행·검증해 API 없이 첫 스킬을 만들 수 있습니다. 실행 가능한 대상이 있어야 하며 회복이나 저장을 보장하지 않습니다. 실행 후 로컬 표본으로 회복을 검증하며, 처음 성공한 대응만 스킬로 저장합니다. 실패한 스킬은 비활성화합니다. 자동 분석을 켠 경우에도 이전 유료 대응이 검증에 성공하지 못하면 원인 진단 전 추가 자동 호출을 중지합니다. 동일 압박 중 반복 호출과 최근 변경 불필요 결과는 억제합니다. 사용률 경고 자체는 AI 호출 조건이 아닙니다. 호출 오류나 성과 미확인으로 중지된 자동 API는 재시작만으로 풀리지 않습니다. `doctor`로 원인을 확인한 뒤 필요할 때만 `resume-ai`로 중지 상태를 해제합니다. 로컬 비용은 추정치로 서버 결제 금액과 다를 수 있습니다.
 
-즉시 조사하거나 API 없이 도구를 확인할 수 있습니다.
+먼저 비용 없는 로컬 진단으로 실행 버전과 학습 경로를 확인할 수 있습니다. `analyze`는 명시적인 유료 요청이므로 필요한 경우에만 실행합니다.
 
 ```sh
+.venv/bin/python system_agent_cli.py --config config.yml doctor
 .venv/bin/python system_agent_cli.py --config config.yml inspect memory
 .venv/bin/python system_agent_cli.py --config config.yml tools
 .venv/bin/python system_agent_cli.py --config config.yml analyze

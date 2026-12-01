@@ -100,7 +100,7 @@ class LinuxTools:
         return result
     def unit_identity(self,unit,system=False):
         argv=['systemctl']+([] if system else ['--user'])+['show',unit,'--no-pager','-p','Id','-p','LoadState','-p','InvocationID','-p','ControlGroup','-p','ActiveState']
-        result=run(argv)
+        result=run(argv,timeout=1)
         if not result.get('ok'):raise ValueError('cannot inspect unit identity')
         facts=dict(line.split('=',1) for line in result['stdout'].splitlines() if '=' in line)
         if facts.get('LoadState')!='loaded' or not facts.get('Id'):raise ValueError('unit is not loaded')
@@ -243,3 +243,28 @@ class LinuxTools:
             return {'memory_current':int((folder/'memory.current').read_text()),
                     'memory_swap_current':int((folder/'memory.swap.current').read_text())}
         except (KeyError,ValueError,OSError):return None
+
+    def propose_local_reclaim(self):
+        """Bootstrap one bounded memory response without a model, still requiring approval."""
+        if self.config.get('system_agent',{}).get('local_reclaim_enabled',True) is not True:return None
+        from agents import AnalysisAgent
+        from priorities import read_priorities
+        priorities=read_priorities(self.store.path.parent/'priorities.json')
+        apps=sorted(AnalysisAgent.applications(),key=lambda a:(-priorities.get(a.key,500),-a.rss))
+        seen=set();deadline=time.monotonic()+2
+        for app in apps:
+            if time.monotonic()>deadline:return None
+            if not app.managed or priorities.get(app.key,500)==0 or app.rss<512*1024**2:continue
+            for process in app.leaders:
+                unit=Path(process.cgroup or '').name
+                if unit in seen or not app_unit(unit):continue
+                seen.add(unit)
+                if len(seen)>3 or time.monotonic()>deadline:return None
+                try:
+                    self.command('reclaim_user_unit',{'unit':unit,'mib':256})
+                    return self.propose('reclaim_user_unit',{'unit':unit,'mib':256},
+                        app.name+' 전용 cgroup에서 제한된 페이지 회수 · 유료 AI 호출 없음',
+                        '최대 256 MiB 회수를 요청하고 실제 대상·호스트 메모리와 PSI를 비교합니다. 회수량은 보장되지 않습니다.',
+                        '추가 회수를 중단합니다. 회수된 페이지는 앱이 접근할 때 다시 로드될 수 있으며 즉시 원상 복구하는 작업은 아닙니다.')
+                except (ValueError,OSError,psutil.Error):continue
+        return None

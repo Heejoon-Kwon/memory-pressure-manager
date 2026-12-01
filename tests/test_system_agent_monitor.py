@@ -33,3 +33,27 @@ class MonitorIntegrationTests(unittest.TestCase):
                 self.assertFalse(status.exists())
             finally:
                 if child.poll() is None:child.kill();child.communicate(timeout=5)
+
+    def test_paid_auto_analysis_remains_off_with_a_key_budget_and_real_pressure(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from agents import Sample,GIB
+        from system_agent.runtime import monitor
+        class Stop:
+            n=0
+            def is_set(self):return self.n>=6
+            def wait(self,_):self.n+=1
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            config={'openai':{'api_key':'test-key','monthly_budget_usd':10},'system_agent':{'local_reclaim_enabled':False}}
+            owner=SimpleNamespace(config=config,interval=5,stop=Stop(),
+                watch=SimpleNamespace(sample=lambda:Sample(16*GIB,GIB,0,0,5,2)),
+                analysis=SimpleNamespace(applications=lambda:[],pressure=lambda sample:'critical'),
+                early=SimpleNamespace(classify=lambda *args:'critical'),
+                budget=SimpleNamespace(monthly=lambda:{'estimated_microusd':0}))
+            with patch('probe.STATE',root),patch('probe.RUNTIME',root),patch('system_agent.runner.Runner') as runner,patch('system_agent.runtime.run'):
+                monitor(owner)
+                runner.assert_not_called()
+            data=json.loads((root/'status.json').read_text())
+            self.assertFalse(data['automatic_ai_enabled'])
+            self.assertIn('자동 API 꺼짐',data['status'])

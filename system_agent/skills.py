@@ -26,6 +26,7 @@ class Coordinator:
         self.reuse = c.get('enabled', True)
         self.threshold = float(c.get('available_percent', 12))
         self.confirm = int(c.get('consecutive_samples', 3))
+        self.recovery_margin = float(c.get('recovery_margin_percent', .25))
         self.verify_seconds = float(c.get('verification_seconds', 30))
         self.verify_timeout = float(c.get('verification_timeout_seconds', 90))
         self.stable = int(c.get('stable_samples', 3))
@@ -34,8 +35,8 @@ class Coordinator:
         self.no_action_ttl = float(c.get('no_action_cooldown_seconds', 1800))
         self.retry_delay = float(cfg.get('analysis_interval_seconds', 300))
         self.max_ai = int(c.get('max_ai_attempts_per_incident', 2))
-        numbers = (self.threshold, self.verify_seconds, self.verify_timeout, self.gain, self.ttl, self.no_action_ttl, self.retry_delay)
-        if not all(math.isfinite(x) for x in numbers) or not (3 <= self.threshold <= 20 and 1 <= self.confirm <= 10 and 2 <= self.stable <= 10 and 5 <= self.verify_seconds <= self.verify_timeout <= 600 and self.gain >= 32 and self.ttl > 0 and self.no_action_ttl >= 60 and self.retry_delay >= 30 and 1 <= self.max_ai <= 5):
+        numbers = (self.threshold, self.recovery_margin, self.verify_seconds, self.verify_timeout, self.gain, self.ttl, self.no_action_ttl, self.retry_delay)
+        if not all(math.isfinite(x) for x in numbers) or not (3 <= self.threshold <= 20 and .1 <= self.recovery_margin <= 2 and 1 <= self.confirm <= 10 and 2 <= self.stable <= 10 and 5 <= self.verify_seconds <= self.verify_timeout <= 600 and self.gain >= 32 and self.ttl > 0 and self.no_action_ttl >= 60 and self.retry_delay >= 30 and 1 <= self.max_ai <= 5):
             raise ValueError('system_agent.skills 설정 범위를 확인하세요')
         self.danger_samples = 0
         self.last_observation = None
@@ -56,6 +57,10 @@ class Coordinator:
 
     def healthy(self, observation):
         return self.kind(observation) is None and observation['available_percent'] >= self.threshold + 2
+
+    def recovered_for_learning(self, observation):
+        # A 2% hysteresis on 16 GiB exceeds one bounded 256 MiB action.
+        return self.kind(observation) is None and observation['available_percent'] >= self.threshold+self.recovery_margin
 
     @staticmethod
     def worse(now, before):
@@ -130,6 +135,21 @@ class Coordinator:
                 self.summary = '저장된 스킬 재사용 · API 호출 없음 · 로컬 승인 대기'
                 self.store.event('스킬 재사용 승인 대기', skill['title']+'\n새 승인 후 실행하고 결과를 다시 검증합니다. API를 호출하지 않았습니다.', now)
                 return None
+        # A bounded local strategy can bootstrap a real skill without spending on a model.
+        local=getattr(self.tools,'propose_local_reclaim',None)
+        if local and not data.get('local_reclaim_tried') and (data.get('last_failure') or {}).get('action')!='reclaim_user_unit':
+            from .spending import SpendingGuard
+            if SpendingGuard.pressure_warrants_payment(observation):
+                data['local_reclaim_tried']=True
+                request=local()
+                self.store.update_incident(incident,'selecting',now)
+                if request:
+                    attempt=self.store.new_attempt(incident['id'],request['request_id'],source='local',now=now)
+                    data['attempt']=attempt['id']
+                    self.store.update_incident(incident,'awaiting_approval',now)
+                    self.store.event('무료 로컬 대응 승인 대기','보호되지 않은 전용 앱 cgroup의 최대 256 MiB 페이지 회수입니다. AI를 호출하지 않았으며 실행 후 같은 기준으로 검증·학습합니다.',now)
+                    self.summary='로컬 페이지 회수 · API 호출 없음 · 승인 대기'
+                    return None
         signature = hashlib.sha256(canonical(data['context']).encode()).hexdigest()
         cached = self.store.negative(signature, now)
         if not force and not data.get('skill_failed') and cached and not self.worse(observation, cached):
@@ -162,9 +182,13 @@ class Coordinator:
             if not incident or incident['id'] != incident_id or incident['state'] != 'analyzing':
                 if outcome.get('request_id'):
                     self.store.cancel_pending(outcome['request_id'])
+                if outcome.get('session_id'):
+                    from .spending import SpendingGuard
+                    SpendingGuard(self.store,{}).finish(outcome['session_id'],'unproductive','조사 중 압박 해소 또는 대상 변경')
                 return
             data = incident['data']
             if outcome.get('kind') == 'proposal':
+                if outcome.get('session_id'):data['paid_session_id']=outcome['session_id']
                 attempt = self.store.new_attempt(incident_id, outcome['request_id'], source='ai', now=now)
                 data['attempt'] = attempt['id']
                 self.store.update_incident(incident, 'awaiting_approval', now)
@@ -192,23 +216,26 @@ class Coordinator:
             execution=self.store.execution(attempt['change_id'])
             if now-(execution['started'] if execution else change['created'])>120:
                 self.store.update_attempt(attempt,'inconclusive')
+                self._paid_outcome(incident,False,'실행 결과를 확인할 수 없음')
                 data['blocked_reason']='실행 완료를 확인하지 못함 · 조회 후 수동 확인 필요'
                 self.store.update_incident(incident,'blocked',now)
                 self.summary=data['blocked_reason']
                 return True
         if change['state'] in ('pending', 'approved', 'running'):
-            self.summary = '저장된 스킬' if attempt['source'] == 'skill' else 'AI 대응'
+            self.summary = {'skill':'저장된 스킬','local':'무료 로컬 대응'}.get(attempt['source'],'AI 대응')
             self.summary += ' · 승인/실행 대기 · 추가 API 호출 없음'
             self.store.update_incident(incident, 'awaiting_approval', now)
             return True
         if change['state'] in ('rejected', 'expired', 'cancelled'):
             self.store.update_attempt(attempt, 'cancelled')
+            self._paid_outcome(incident,False,'승인 거부 또는 만료')
             self.store.update_incident(incident, 'blocked', now)
             self.summary = '거부·만료된 대응은 실행·학습·API 재요청하지 않음'
             return True
         if change['state'] == 'failed':
             if (change['result'] or {}).get('outcome_unknown') or (change['result'] or {}).get('exit_code') in (126, 127):
                 self.store.update_attempt(attempt, 'inconclusive')
+                self._paid_outcome(incident,False,'권한 거부 또는 실행 결과 불명확')
                 self.store.update_incident(incident, 'blocked', now)
                 self.summary = '권한 거부 또는 실행 결과 불명확 · 자동 재시도 중지'
                 return True
@@ -219,6 +246,7 @@ class Coordinator:
         baseline = execution['baseline']
         if not self.kind(baseline) or self.tools.reusable_template(change['payload']) is None:
             self.store.update_attempt(attempt, 'not_learnable')
+            self._paid_outcome(incident,False,'실행 전 압박 없음 또는 학습 대상이 아닌 행동')
             self.store.event('스킬 저장 제외', '실행 직전 실제 압박이 없었거나 반복 가능한 메모리 행동이 아닙니다.', now)
             self.store.update_incident(incident, 'observing', now)
             data['attempt'] = None
@@ -243,7 +271,7 @@ class Coordinator:
                 target_reclaimed=bool(before_target and after_target and (before_target['memory_current']-after_target['memory_current'])/1024**2>=required_gain)
             recovered = observation['available_mib'] - baseline['available_mib'] >= required_gain
             stall_relief = ((baseline.get('psi_full_avg10') or 0) >= 1 and (observation.get('psi_full_avg10') or 0) <= baseline['psi_full_avg10'] / 2) or ((baseline.get('psi_some_avg10') or 0) >= 2 and (observation.get('psi_some_avg10') or 0) <= baseline['psi_some_avg10'] / 2)
-            metrics['samples'].append({'observed_at': now, 'available_mib': observation['available_mib'], 'psi_full_avg10': observation.get('psi_full_avg10'), 'good': self.healthy(observation) and target_reclaimed and (recovered or stall_relief)})
+            metrics['samples'].append({'observed_at': now, 'available_mib': observation['available_mib'], 'psi_full_avg10': observation.get('psi_full_avg10'), 'good': self.recovered_for_learning(observation) and target_reclaimed and (recovered or stall_relief)})
             metrics['samples'] = metrics['samples'][-20:]
         self.store.update_attempt(attempt, 'verifying')
         self.store.update_incident(incident, 'verifying', now)
@@ -260,6 +288,7 @@ class Coordinator:
                     title = TITLES[template['action']]
                     self.store.learn(title, template, data['context'], now)
                     self.store.event('검증된 대응 스킬 저장', title+f"\n실행 전 가용 {baseline['available_mib']:.0f} MiB → 현재 {observation['available_mib']:.0f} MiB. 연속 {self.stable}개 표본과 보호 앱 생존을 확인했습니다.", now)
+                self._paid_outcome(incident,True,'실행 후 메모리 회복과 스킬 학습 검증 완료')
                 self._resolve(incident, now, '회복 검증 완료 · 다음에는 이 스킬부터 확인')
                 return True
         if metrics['hazard'] or elapsed >= self.verify_timeout:
@@ -269,7 +298,9 @@ class Coordinator:
 
     def _failed(self, incident, attempt, observation, reason):
         now = observation['observed_at']
+        attempt['data']['failure_reason']=reason
         self.store.update_attempt(attempt, 'failed')
+        self._paid_outcome(incident,False,reason)
         if attempt['skill_id']:
             self.store.skill_result(attempt['skill_id'], False, now)
         data = incident['data']
@@ -283,7 +314,14 @@ class Coordinator:
         return False
 
     def _resolve(self, incident, now, reason):
+        if not reason.startswith('회복 검증 완료'):self._paid_outcome(incident,False,reason)
         self.store.update_incident(incident, 'resolved', now)
         self.store.event('메모리 압박 대응 종료', reason, now)
         self.danger_samples = 0
         self.summary = reason
+
+    def _paid_outcome(self,incident,verified,reason):
+        session_id=incident['data'].pop('paid_session_id',None)
+        if session_id:
+            from .spending import SpendingGuard
+            SpendingGuard(self.store,{}).finish(session_id,'verified' if verified else 'unproductive',reason)

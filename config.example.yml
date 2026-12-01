@@ -10,11 +10,16 @@ prevention:
   release_available_percent: 27
   prediction_seconds: 30
 openai:
+  automatic_analysis: false     # Opt in only after local diagnosis confirms a useful response path
+  max_automatic_analyses_per_day: 1
+  max_automatic_model_requests: 3
+  max_analysis_cost_usd: 0.02
   api_key: ""
   model: gpt-6-luna
   monthly_budget_usd: 0
 system_agent:
   enabled: true
+  local_reclaim_enabled: true   # One bounded local approval proposal before any paid planning
   analysis_interval_seconds: 300
   max_tool_steps: 8              # Model rounds, including a final summary round
   max_tool_calls: 24             # Read calls; separate from model rounds
@@ -22,6 +27,7 @@ system_agent:
     enabled: true
     available_percent: 12        # Sustained low availability; warnings alone do not trigger AI
     consecutive_samples: 3
+    recovery_margin_percent: 0.25
     verification_seconds: 30
     verification_timeout_seconds: 90
     stable_samples: 3

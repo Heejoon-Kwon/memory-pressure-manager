@@ -1,2 +1,2 @@
 """Build identity shown in the UI and diagnostics to detect old running copies."""
-BUILD = '2026.12.01.1'
+BUILD = '2026.12.01.2'

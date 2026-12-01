@@ -23,8 +23,9 @@ CREATE TABLE IF NOT EXISTS attempts (id TEXT PRIMARY KEY, incident_id TEXT, chan
 CREATE TABLE IF NOT EXISTS executions (change_id TEXT PRIMARY KEY, started REAL, finished REAL, baseline TEXT);
 CREATE TABLE IF NOT EXISTS learned_skills (id TEXT PRIMARY KEY, signature TEXT UNIQUE, title TEXT, template TEXT, context TEXT, state TEXT, successes INTEGER, failures INTEGER, created REAL, updated REAL, last_used REAL);
 CREATE TABLE IF NOT EXISTS agent_events (id TEXT PRIMARY KEY, created REAL, title TEXT, body TEXT);
+CREATE TABLE IF NOT EXISTS paid_sessions (id TEXT PRIMARY KEY, mode TEXT, incident_id TEXT, day TEXT, started REAL, finished REAL, state TEXT, calls INTEGER, used_micro INTEGER, reason TEXT, request_id TEXT);
 CREATE TABLE IF NOT EXISTS negative_cache (signature TEXT PRIMARY KEY, expires REAL, observation TEXT);''')
-            version='2026.12.01.1'
+            version='2026.12.01.2'
             row=db.execute("SELECT value FROM agent_metadata WHERE key='context_version'").fetchone()
             if not row or row[0]!=version:
                 db.execute('DELETE FROM context')
